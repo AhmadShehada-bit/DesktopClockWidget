@@ -33,7 +33,6 @@ namespace DesktopClock
         private ISettingsHost _host;
         private WidgetSettings _preview;
         private WidgetSettings _original;
-        private bool _applied = false;
         private bool _isUpdatingUi = false;
 
         // General Tab
@@ -327,7 +326,6 @@ namespace DesktopClock
             var btnApply = CreateStyledButton("Apply", 90);
             btnApply.Click += (s, e) =>
             {
-                _applied = true;
                 _original = SettingsManager.Clone(_preview);
                 if (_host != null) _host.CommitSettings(_preview);
                 Fonts.ClearPreviewCache();
@@ -336,7 +334,7 @@ namespace DesktopClock
             var btnOk = CreateStyledButton("OK", 80);
             btnOk.Click += (s, e) =>
             {
-                _applied = true;
+                _original = SettingsManager.Clone(_preview);
                 if (_host != null) _host.CommitSettings(_preview);
                 Fonts.ClearPreviewCache();
                 Close();
@@ -345,9 +343,7 @@ namespace DesktopClock
             var btnCancel = CreateStyledButton("Cancel", 80);
             btnCancel.Click += (s, e) =>
             {
-                if (_host != null) _host.ApplyPreview(_original);
-                Fonts.ClearPreviewCache();
-                Close();
+                Close(); // Closing restores the last applied settings
             };
 
             bottomBar.Children.Add(btnApply);
@@ -364,7 +360,8 @@ namespace DesktopClock
                 if (_host != null)
                 {
                     _host.SetElementEditingHighlight(null);
-                    if (!_applied) _host.ApplyPreview(_original);
+                    // Back to what was last applied. Committed, because dragging the widget may have saved an unapplied preview.
+                    _host.CommitSettings(_original);
                 }
                 Fonts.ClearPreviewCache();
             };
@@ -4136,7 +4133,7 @@ namespace DesktopClock
             _btnRefreshWeather.Click += (s, e) =>
             {
                 if (_preview.Weather == null) _preview.Weather = new WeatherSettings();
-                WeatherService.FetchWeatherAsync(_preview.Weather, null);
+                WeatherService.InvalidateCache();
                 ApplyPreviewLive();
             };
             spWPos.Children.Add(_btnRefreshWeather);

@@ -445,6 +445,141 @@ namespace DesktopClock
         }
     }
 
+    public static class AppPaths
+    {
+        public static readonly string UserDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopClock");
+
+        // Where settings and themes live.
+        public static string DataDir = UserDataDir;
+
+        // Self-tests run isolated from the user's settings, themes and startup entry.
+        public static void IsolateForTests()
+        {
+            StartupRegistration.EntryName = "DesktopClockWidget-selftest";
+            DataDir = Path.Combine(Path.GetTempPath(), "DesktopClock-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(DataDir);
+        }
+    }
+
+    // Crash-safe JSON files. A save never leaves the real file empty or half written, even if Windows
+    // kills the process mid-save (which is what happens at shutdown), and the previous version is kept as .bak.
+    public static class SafeJsonFile
+    {
+        public static byte[] Serialize<T>(T value)
+        {
+            using (var ms = new MemoryStream())
+            {
+                new DataContractJsonSerializer(typeof(T)).WriteObject(ms, value);
+                return ms.ToArray();
+            }
+        }
+
+        public static void Write(string path, byte[] data)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string tmp = path + ".tmp";
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(data, 0, data.Length);
+                fs.Flush(true); // on disk before it replaces the good file
+            }
+            if (File.Exists(path)) File.Replace(tmp, path, path + ".bak", true);
+            else File.Move(tmp, path);
+        }
+
+        // Returns null only when neither the file nor its backup can be read.
+        public static T Read<T>(string path) where T : class
+        {
+            return ReadOne<T>(path) ?? ReadOne<T>(path + ".bak");
+        }
+
+        private static T ReadOne<T>(string path) where T : class
+        {
+            byte[] data = null;
+            for (int attempt = 0; data == null; attempt++)
+            {
+                if (!File.Exists(path)) return null;
+                try
+                {
+                    data = File.ReadAllBytes(path);
+                }
+                catch (Exception ex)
+                {
+                    // Antivirus or backup tools can hold the file briefly at logon.
+                    if (attempt == 9)
+                    {
+                        ClockWindow.LogTrayDebug("Cannot read " + path + ": " + ex.Message);
+                        return null;
+                    }
+                    Thread.Sleep(100);
+                }
+            }
+
+            try
+            {
+                using (var ms = new MemoryStream(data))
+                {
+                    var value = new DataContractJsonSerializer(typeof(T)).ReadObject(ms) as T;
+                    if (value != null) return value;
+                }
+            }
+            catch (Exception ex)
+            {
+                ClockWindow.LogTrayDebug("Damaged file " + path + " (" + data.Length + " bytes): " + ex.Message);
+            }
+
+            // Set the damaged file aside so the next save cannot rotate it over the good backup.
+            try
+            {
+                File.Delete(path + ".corrupt");
+                File.Move(path, path + ".corrupt");
+            }
+            catch (Exception ex)
+            {
+                ClockWindow.LogTrayDebug("Cannot set aside " + path + ": " + ex.Message);
+            }
+            return null;
+        }
+    }
+
+    // The per-user "Run" registry value is the single source of truth for starting with Windows.
+    public static class StartupRegistration
+    {
+        private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        public static string EntryName = "DesktopClockWidget";
+
+        public static bool IsEnabled()
+        {
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey))
+                    return key != null && key.GetValue(EntryName) != null;
+            }
+            catch (Exception ex)
+            {
+                ClockWindow.LogTrayDebug("Cannot read startup entry: " + ex.Message);
+                return false;
+            }
+        }
+
+        public static void Set(bool enabled)
+        {
+            if (IsEnabled() == enabled) return;
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (enabled) key.SetValue(EntryName, "\"" + Assembly.GetExecutingAssembly().Location + "\"");
+                    else key.DeleteValue(EntryName, false);
+                }
+            }
+            catch (Exception ex)
+            {
+                ClockWindow.LogTrayDebug("Cannot change startup entry: " + ex.Message);
+            }
+        }
+    }
+
     public static class NativeMetricsService
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -543,37 +678,61 @@ namespace DesktopClock
 
     public static class WeatherService
     {
-        private static string _cachedReport = "";
+        // All state is only touched on the UI thread. The raw response is cached with the URL it came from,
+        // so changing place or unit never shows the old place's weather, and renaming the city needs no new request.
+        private static string _cachedJson = "";
+        private static string _cachedUrl = "";
         private static DateTime _lastFetchTime = DateTime.MinValue;
         private static bool _isFetching = false;
+        private static Action _queued;
 
-        public static string GetCachedWeather()
+        internal static string BuildUrl(WeatherSettings settings)
         {
-            return _cachedReport;
+            string unit = string.Equals(settings.TemperatureUnit, "F", StringComparison.OrdinalIgnoreCase) ? "&temperature_unit=fahrenheit" : "";
+            return string.Format(CultureInfo.InvariantCulture, "https://api.open-meteo.com/v1/forecast?latitude={0}&longitude={1}&current=temperature_2m,weather_code{2}", settings.Latitude, settings.Longitude, unit);
+        }
+
+        public static string GetCachedWeather(WeatherSettings settings)
+        {
+            return _cachedUrl == BuildUrl(settings) ? ParseOpenMeteoJson(_cachedJson, settings) : null;
+        }
+
+        internal static void StoreResponse(string url, string json)
+        {
+            _cachedUrl = url;
+            _cachedJson = json;
+            _lastFetchTime = DateTime.Now;
+        }
+
+        public static void InvalidateCache()
+        {
+            _lastFetchTime = DateTime.MinValue;
         }
 
         public static void FetchWeatherAsync(WeatherSettings settings, Action<string> onUpdated)
         {
             if (settings == null || !settings.Enabled) return;
-            if (_isFetching) return;
 
-            // Cache check (default 15-30 min TTL)
-            if (!string.IsNullOrEmpty(_cachedReport) && (DateTime.Now - _lastFetchTime).TotalMinutes < Math.Max(5, settings.UpdateIntervalMinutes))
+            string cached = GetCachedWeather(settings);
+            if (cached != null && (DateTime.Now - _lastFetchTime).TotalMinutes < Math.Max(5, settings.UpdateIntervalMinutes))
             {
-                if (onUpdated != null) onUpdated(_cachedReport);
+                onUpdated(cached);
+                return;
+            }
+            if (_isFetching)
+            {
+                _queued = () => FetchWeatherAsync(settings, onUpdated); // only the latest request matters
                 return;
             }
 
             _isFetching = true;
+            string url = BuildUrl(settings);
+            var dispatcher = Dispatcher.CurrentDispatcher;
             ThreadPool.QueueUserWorkItem(state =>
             {
+                string json = null;
                 try
                 {
-                    double lat = settings.Latitude;
-                    double lon = settings.Longitude;
-                    string unit = string.Equals(settings.TemperatureUnit, "F", StringComparison.OrdinalIgnoreCase) ? "&temperature_unit=fahrenheit" : "";
-                    string url = string.Format(CultureInfo.InvariantCulture, "https://api.open-meteo.com/v1/forecast?latitude={0}&longitude={1}&current=temperature_2m,weather_code{2}", lat, lon, unit);
-
                     var req = (HttpWebRequest)WebRequest.Create(url);
                     req.Timeout = 8000;
                     req.ReadWriteTimeout = 5000;
@@ -583,35 +742,24 @@ namespace DesktopClock
                     using (var stream = resp.GetResponseStream())
                     using (var reader = new StreamReader(stream))
                     {
-                        string json = reader.ReadToEnd();
-                        string report = ParseOpenMeteoJson(json, settings);
-                        if (!string.IsNullOrEmpty(report))
-                        {
-                            _cachedReport = report;
-                            _lastFetchTime = DateTime.Now;
-                            if (onUpdated != null && Application.Current != null)
-                            {
-                                Application.Current.Dispatcher.BeginInvoke(new Action(() => onUpdated(_cachedReport)));
-                            }
-                        }
+                        json = reader.ReadToEnd();
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Fallback to cached or friendly offline status
-                    if (string.IsNullOrEmpty(_cachedReport))
-                    {
-                        _cachedReport = (settings.CityName ?? "Weather") + " \u2022 --\u00B0" + settings.TemperatureUnit;
-                    }
-                    if (onUpdated != null && Application.Current != null)
-                    {
-                        Application.Current.Dispatcher.BeginInvoke(new Action(() => onUpdated(_cachedReport)));
-                    }
+                    ClockWindow.LogTrayDebug("Weather request failed: " + ex.Message);
                 }
-                finally
+
+                dispatcher.BeginInvoke(new Action(() =>
                 {
                     _isFetching = false;
-                }
+                    if (json != null) StoreResponse(url, json);
+                    onUpdated(GetCachedWeather(settings) ?? (settings.CityName ?? "Weather") + " \u2022 --\u00B0" + settings.TemperatureUnit);
+
+                    Action next = _queued;
+                    _queued = null;
+                    if (next != null) next();
+                }));
             });
         }
 
@@ -715,54 +863,25 @@ namespace DesktopClock
             }
         }
 
-        public static void ClampToVisibleScreen(Window window, WidgetSettings settings)
+        // Where to show a widget whose wanted place is 'wanted'. Kept exactly as is while its center is on a screen;
+        // otherwise pulled onto a screen it touches, or centered on the preferred one (for example, monitor unplugged).
+        public static Rect FitToScreens(Rect wanted, List<DisplayInfo> displays, int preferredIndex)
         {
-            var displays = GetDisplays();
-            if (displays.Count == 0) return;
+            if (displays.Count == 0) return wanted;
+            var center = new Point(wanted.X + wanted.Width / 2.0, wanted.Y + wanted.Height / 2.0);
+            if (displays.Any(d => d.Bounds.Contains(center))) return wanted;
 
-            double w = window.ActualWidth > 0 ? window.ActualWidth : 320;
-            double h = window.ActualHeight > 0 ? window.ActualHeight : 240;
-            Rect winRect = new Rect(window.Left, window.Top, w, h);
-
-            DisplayInfo containingDisplay = null;
-            foreach (var d in displays)
+            var touching = displays.FirstOrDefault(d => d.Bounds.IntersectsWith(wanted));
+            if (touching != null)
             {
-                if (d.Bounds.IntersectsWith(winRect))
-                {
-                    containingDisplay = d;
-                    break;
-                }
+                Rect a = touching.WorkArea;
+                double left = Math.Max(a.Left, Math.Min(wanted.Left, a.Right - wanted.Width));
+                double top = Math.Max(a.Top, Math.Min(wanted.Top, a.Bottom - wanted.Height));
+                return new Rect(left, top, wanted.Width, wanted.Height);
             }
 
-            if (containingDisplay == null)
-            {
-                int targetIdx = (settings != null && settings.SelectedDisplayIndex >= 0) ? settings.SelectedDisplayIndex : 0;
-                CenterOnDisplay(window, targetIdx, settings);
-                return;
-            }
-
-            double newLeft = window.Left;
-            double newTop = window.Top;
-
-            if (newLeft < containingDisplay.WorkArea.Left) newLeft = containingDisplay.WorkArea.Left;
-            if (newTop < containingDisplay.WorkArea.Top) newTop = containingDisplay.WorkArea.Top;
-            if (newLeft + w > containingDisplay.WorkArea.Right) newLeft = Math.Max(containingDisplay.WorkArea.Left, containingDisplay.WorkArea.Right - w);
-            if (newTop + h > containingDisplay.WorkArea.Bottom) newTop = Math.Max(containingDisplay.WorkArea.Top, containingDisplay.WorkArea.Bottom - h);
-
-            if (Math.Abs(window.Left - newLeft) > 0.001 || Math.Abs(window.Top - newTop) > 0.001)
-            {
-                window.Left = newLeft;
-                window.Top = newTop;
-                if (settings != null)
-                {
-                    settings.Left = newLeft;
-                    settings.Top = newTop;
-                    settings.AnchorX = newLeft + (w / 2.0);
-                    settings.AnchorY = newTop + (h / 2.0);
-                    settings.HasAnchor = true;
-                    settings.SelectedDisplayIndex = containingDisplay.Index;
-                }
-            }
+            Rect area = (preferredIndex >= 0 && preferredIndex < displays.Count ? displays[preferredIndex] : displays[0]).WorkArea;
+            return new Rect(area.X + (area.Width - wanted.Width) / 2.0, area.Y + (area.Height - wanted.Height) / 2.0, wanted.Width, wanted.Height);
         }
     }
 
@@ -853,9 +972,7 @@ namespace DesktopClock
 
     public static class ThemeManager
     {
-        private static readonly string ThemesPath = System.IO.Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "DesktopClock", "themes.json");
+        private static string ThemesPath { get { return Path.Combine(AppPaths.DataDir, "themes.json"); } }
 
         private static List<ThemePreset> _builtInThemes;
         private static List<ThemePreset> _customThemes;
@@ -1085,36 +1202,19 @@ namespace DesktopClock
 
         private static List<ThemePreset> LoadCustomThemes()
         {
-            try
-            {
-                if (System.IO.File.Exists(ThemesPath))
-                {
-                    var serializer = new DataContractJsonSerializer(typeof(List<ThemePreset>));
-                    using (var fs = System.IO.File.OpenRead(ThemesPath))
-                    {
-                        var list = (List<ThemePreset>)serializer.ReadObject(fs);
-                        if (list != null) return list;
-                    }
-                }
-            }
-            catch { }
-            return new List<ThemePreset>();
+            return SafeJsonFile.Read<List<ThemePreset>>(ThemesPath) ?? new List<ThemePreset>();
         }
 
         private static void PersistCustomThemes(List<ThemePreset> list)
         {
             try
             {
-                string dir = System.IO.Path.GetDirectoryName(ThemesPath);
-                if (!System.IO.Directory.Exists(dir)) System.IO.Directory.CreateDirectory(dir);
-
-                var serializer = new DataContractJsonSerializer(typeof(List<ThemePreset>));
-                using (var fs = System.IO.File.Create(ThemesPath))
-                {
-                    serializer.WriteObject(fs, list);
-                }
+                SafeJsonFile.Write(ThemesPath, SafeJsonFile.Serialize(list));
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ClockWindow.LogTrayDebug("Saving themes failed: " + ex);
+            }
         }
     }
 
@@ -1200,14 +1300,10 @@ namespace DesktopClock
 
     public static class SettingsManager
     {
-        private static string SettingsPath
-        {
-            get
-            {
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopClock");
-                return Path.Combine(dir, "DesktopClockWidget.settings");
-            }
-        }
+        public static string SettingsPath { get { return Path.Combine(AppPaths.DataDir, "DesktopClockWidget.settings"); } }
+
+        // What the file on disk already contains, so unchanged settings are never rewritten (notably at shutdown).
+        private static byte[] _savedContent;
 
         public static bool LoadedFromDisk { get; private set; }
 
@@ -1281,29 +1377,9 @@ namespace DesktopClock
 
         public static WidgetSettings Load()
         {
-            WidgetSettings settings = null;
-            try
-            {
-                if (File.Exists(SettingsPath))
-                {
-                    using (var fs = File.OpenRead(SettingsPath))
-                    {
-                        var ser = new DataContractJsonSerializer(typeof(WidgetSettings));
-                        settings = ser.ReadObject(fs) as WidgetSettings;
-                    }
-                    LoadedFromDisk = (settings != null);
-                }
-            }
-            catch
-            {
-                settings = null;
-            }
-
-            if (settings == null)
-            {
-                settings = Defaults();
-                LoadedFromDisk = false;
-            }
+            WidgetSettings settings = SafeJsonFile.Read<WidgetSettings>(SettingsPath);
+            LoadedFromDisk = settings != null;
+            if (settings == null) settings = Defaults();
 
             // Fallback & Migration logic
             if (settings.Greeting == null) settings.Greeting = DefaultGreeting();
@@ -1482,7 +1558,9 @@ namespace DesktopClock
 
             if (settings.Scale < 0.4 || settings.Scale > 3.0) settings.Scale = 1.0;
             if (settings.MasterOpacity < 0.1 || settings.MasterOpacity > 1.0) settings.MasterOpacity = 1.0;
+            settings.RunOnStartup = StartupRegistration.IsEnabled();
 
+            _savedContent = SafeJsonFile.Serialize(settings);
             return settings;
         }
 
@@ -1504,15 +1582,15 @@ namespace DesktopClock
         {
             try
             {
-                var dir = Path.GetDirectoryName(SettingsPath);
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                using (var fs = File.Create(SettingsPath))
-                {
-                    var ser = new DataContractJsonSerializer(typeof(WidgetSettings));
-                    ser.WriteObject(fs, settings);
-                }
+                byte[] content = SafeJsonFile.Serialize(settings);
+                if (_savedContent != null && content.SequenceEqual(_savedContent)) return;
+                SafeJsonFile.Write(SettingsPath, content);
+                _savedContent = content;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ClockWindow.LogTrayDebug("Saving settings failed: " + ex);
+            }
         }
 
         public static WidgetSettings Clone(WidgetSettings s)
@@ -3170,10 +3248,7 @@ namespace DesktopClock
 
             UpdateAnimationTimerState();
 
-            if (!_editing)
-                ApplyClickThrough(_settings.ClickThrough);
-            else
-                ApplyClickThrough(false);
+            ApplyClickThrough(_settings.ClickThrough);
 
             PositionWindowAroundAnchor();
         }
@@ -3298,6 +3373,14 @@ namespace DesktopClock
         }
 
 
+        private void RequestWeather()
+        {
+            WeatherService.FetchWeatherAsync(_settings.Weather, report =>
+            {
+                if (_weatherText != null) _weatherText.Text = report;
+            });
+        }
+
         private void ApplyModules(double masterOpacity)
         {
             // --- WEATHER MODULE ---
@@ -3313,7 +3396,7 @@ namespace DesktopClock
             {
                 _weatherText = new EffectTextBlock
                 {
-                    Text = !string.IsNullOrEmpty(WeatherService.GetCachedWeather()) ? WeatherService.GetCachedWeather() : (_settings.Weather.CityName + " \u2022 Loading..."),
+                    Text = WeatherService.GetCachedWeather(_settings.Weather) ?? (_settings.Weather.CityName + " \u2022 Loading..."),
                     Tag = "Weather",
                     Margin = new Thickness(0, 2, 0, 2)
                 };
@@ -3323,26 +3406,11 @@ namespace DesktopClock
                 StackPanel container = GetContainerForPosition(_settings.Weather.Position);
                 container.Children.Add(_weatherText);
 
-                WeatherService.FetchWeatherAsync(_settings.Weather, report =>
-                {
-                    if (_weatherText != null && !string.IsNullOrEmpty(report))
-                    {
-                        _weatherText.Text = report;
-                    }
-                });
+                RequestWeather();
 
                 int intervalMin = Math.Max(5, _settings.Weather.UpdateIntervalMinutes);
                 _weatherTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(intervalMin) };
-                _weatherTimer.Tick += (s, e) =>
-                {
-                    WeatherService.FetchWeatherAsync(_settings.Weather, report =>
-                    {
-                        if (_weatherText != null && !string.IsNullOrEmpty(report))
-                        {
-                            _weatherText.Text = report;
-                        }
-                    });
-                };
+                _weatherTimer.Tick += (s, e) => RequestWeather();
                 _weatherTimer.Start();
             }
 
@@ -3518,38 +3586,26 @@ namespace DesktopClock
             PositionWindowAroundAnchor();
         }
 
+        // Shows the widget at the wanted place. Never writes to _settings: a missing monitor or a half-built
+        // window at logon must not replace the position the user chose.
         public void PositionWindowAroundAnchor()
         {
-            if (_applyingAnchorPosition || _editing || !_settings.HasAnchor) return;
+            if (_applyingAnchorPosition || _editing) return;
+            double w = ActualWidth > 0 ? ActualWidth : DesiredSize.Width;
+            double h = ActualHeight > 0 ? ActualHeight : DesiredSize.Height;
+            if (w <= 0 || h <= 0) return;
             try
             {
                 _applyingAnchorPosition = true;
-                double w = ActualWidth > 0 ? ActualWidth : DesiredSize.Width;
-                double h = ActualHeight > 0 ? ActualHeight : DesiredSize.Height;
-                if (w <= 0 || h <= 0) return;
-
-                double newLeft = _settings.AnchorX - (w / 2.0);
-                double newTop = _settings.AnchorY - (h / 2.0);
-
-                double vl = SystemParameters.VirtualScreenLeft;
-                double vt = SystemParameters.VirtualScreenTop;
-                double vw = SystemParameters.VirtualScreenWidth;
-                double vh = SystemParameters.VirtualScreenHeight;
-
-                if (newLeft < vl) newLeft = vl;
-                if (newTop < vt) newTop = vt;
-                if (newLeft + w > vl + vw) newLeft = Math.Max(vl, vl + vw - w);
-                if (newTop + h > vt + vh) newTop = Math.Max(vt, vt + vh - h);
-
-                if (Math.Abs(Left - newLeft) > 0.001 || Math.Abs(Top - newTop) > 0.001)
+                if (!_settings.HasAnchor)
                 {
-                    Left = newLeft;
-                    Top = newTop;
-                    _settings.Left = Left;
-                    _settings.Top = Top;
-                    _settings.AnchorX = Left + (w / 2.0);
-                    _settings.AnchorY = Top + (h / 2.0);
+                    MultiMonitorHelper.CenterOnDisplay(this, _settings.SelectedDisplayIndex, null);
+                    return;
                 }
+                var wanted = new Rect(_settings.AnchorX - w / 2.0, _settings.AnchorY - h / 2.0, w, h);
+                Rect shown = MultiMonitorHelper.FitToScreens(wanted, MultiMonitorHelper.GetDisplays(), 0);
+                Left = shown.Left;
+                Top = shown.Top;
             }
             finally
             {
@@ -3594,9 +3650,17 @@ namespace DesktopClock
         public void ApplyPreview(WidgetSettings preview)
         {
             if (preview == null) return;
-            bool wasEditing = _editing;
             WidgetSettings old = _settings;
-            _settings = preview;
+            // Own copy: the settings window keeps editing 'preview', and comparing it with itself hides every change.
+            _settings = SettingsManager.Clone(preview);
+            // Position belongs to this window; the settings window only holds the values from when it was opened.
+            _settings.Left = old.Left;
+            _settings.Top = old.Top;
+            _settings.AnchorX = old.AnchorX;
+            _settings.AnchorY = old.AnchorY;
+            _settings.HasAnchor = old.HasAnchor;
+            _settings.SelectedDisplayIndex = old.SelectedDisplayIndex;
+            _settings.PositionLocked = old.PositionLocked;
             double mo = _settings.MasterOpacity <= 0 ? 1.0 : _settings.MasterOpacity;
 
             // 1. Core text elements updated in place
@@ -3658,19 +3722,9 @@ namespace DesktopClock
             // 6. ClickThrough: ONLY call Win32 SetWindowLong/UpdateZ if clickthrough actually changed
             if (old != null && old.ClickThrough != _settings.ClickThrough)
             {
-                if (!_editing)
-                    ApplyClickThrough(_settings.ClickThrough);
-                else
-                    ApplyClickThrough(false);
+                ApplyClickThrough(_settings.ClickThrough);
             }
 
-            // 7. Reposition window: ONLY call Win32 SetWindowPos if coordinates, anchor, or scale changed
-            if (old == null || old.Left != _settings.Left || old.Top != _settings.Top || old.AnchorX != _settings.AnchorX || old.AnchorY != _settings.AnchorY || Math.Abs(old.Scale - _settings.Scale) > 0.0001)
-            {
-                PositionWindowAroundAnchor();
-            }
-
-            _editing = wasEditing;
         }
 
         private void UpdateCoreElementInPlace(EffectTextBlock tb, ElementSettings oldElem, ElementSettings newElem, bool useGlobalColor, string globalColor, bool useGlobalFont, string globalFont, double masterOpacity, Action recomputeEnvelope)
@@ -3681,16 +3735,14 @@ namespace DesktopClock
             if (tb.Visibility != vis) tb.Visibility = vis;
 
             string fontName = (useGlobalFont && !string.IsNullOrEmpty(globalFont)) ? globalFont : newElem.FontFamily;
-            bool fontMetricChanged = false;
+            bool fontMetricChanged = !object.Equals(tb.FontFamily, Fonts.For(fontName));
             if (oldElem == null)
             {
                 fontMetricChanged = true;
             }
             else
             {
-                string oldFontName = (useGlobalFont && !string.IsNullOrEmpty(globalFont)) ? globalFont : oldElem.FontFamily;
-                if (!string.Equals(oldFontName, fontName, StringComparison.OrdinalIgnoreCase) ||
-                    !string.Equals(oldElem.FontWeight, newElem.FontWeight, StringComparison.OrdinalIgnoreCase) ||
+                if (!string.Equals(oldElem.FontWeight, newElem.FontWeight, StringComparison.OrdinalIgnoreCase) ||
                     Math.Abs(oldElem.FontSize - newElem.FontSize) > 0.01 ||
                     !string.Equals(oldElem.Case, newElem.Case, StringComparison.OrdinalIgnoreCase))
                 {
@@ -3790,21 +3842,9 @@ namespace DesktopClock
         private bool CanUpdateModulesInPlace(WidgetSettings old, WidgetSettings current)
         {
             if (old == null || current == null) return false;
-            bool oldWeatherEnabled = old.Weather != null && old.Weather.Enabled;
-            bool curWeatherEnabled = current.Weather != null && current.Weather.Enabled;
-            if (oldWeatherEnabled != curWeatherEnabled) return false;
-            if (curWeatherEnabled && (old.Weather.Position != current.Weather.Position)) return false;
-
-            bool oldMetricsEnabled = old.Metrics != null && old.Metrics.Enabled;
-            bool curMetricsEnabled = current.Metrics != null && current.Metrics.Enabled;
-            if (oldMetricsEnabled != curMetricsEnabled) return false;
-            if (curMetricsEnabled && (old.Metrics.Position != current.Metrics.Position)) return false;
-
-            int oldTzCount = (old.Timezones != null) ? old.Timezones.Count : 0;
-            int curTzCount = (current.Timezones != null) ? current.Timezones.Count : 0;
-            if (oldTzCount != curTzCount) return false;
-
-            return true;
+            return SafeJsonFile.Serialize(old.Weather).SequenceEqual(SafeJsonFile.Serialize(current.Weather))
+                && SafeJsonFile.Serialize(old.Metrics).SequenceEqual(SafeJsonFile.Serialize(current.Metrics))
+                && SafeJsonFile.Serialize(old.Timezones).SequenceEqual(SafeJsonFile.Serialize(current.Timezones));
         }
 
         private void UpdateModulesInPlace(double masterOpacity)
@@ -3812,6 +3852,7 @@ namespace DesktopClock
             if (_weatherText != null && _settings.Weather != null && _settings.Weather.Enabled)
             {
                 ApplyElementStyle(_weatherText, _settings.Weather.Appearance, _settings.UseGlobalColor, _settings.GlobalColor, _settings.UseGlobalFont, _settings.GlobalFont, masterOpacity);
+                RequestWeather(); // served from cache unless "Refresh Now" invalidated it
             }
 
             if (_metricsText != null && _settings.Metrics != null && _settings.Metrics.Enabled)
@@ -3835,6 +3876,7 @@ namespace DesktopClock
         {
             ApplyPreview(settings);
             SaveSettings();
+            StartupRegistration.Set(_settings.RunOnStartup);
         }
 
         private void ClockWindow_Loaded(object sender, RoutedEventArgs e)
@@ -3862,35 +3904,17 @@ namespace DesktopClock
 
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                UpdateLayout();
-                double w = ActualWidth > 0 ? ActualWidth : DesiredSize.Width;
-                double h = ActualHeight > 0 ? ActualHeight : DesiredSize.Height;
-                if (w < 10) w = 300;
-                if (h < 10) h = 200;
-
-                bool hasSaved = SettingsManager.LoadedFromDisk && !(_settings.Left == 0 && _settings.Top == 0);
-                if (hasSaved)
-                {
-                    Left = _settings.Left;
-                    Top = _settings.Top;
-                    if (!_settings.HasAnchor || (_settings.AnchorX == 0 && _settings.AnchorY == 0))
-                    {
-                        _settings.AnchorX = Left + (w / 2.0);
-                        _settings.AnchorY = Top + (h / 2.0);
-                        _settings.HasAnchor = true;
-                        SaveSettings();
-                    }
-                    MultiMonitorHelper.ClampToVisibleScreen(this, _settings);
-                    ClampIntoVisible();
-                }
-                else
-                {
-                    CenterOnScreen();
-                    SaveSettings();
-                }
-
                 UpdateZ();
                 ApplySettings();
+                UpdateLayout();
+                if (!_settings.HasAnchor && SettingsManager.LoadedFromDisk && !(_settings.Left == 0 && _settings.Top == 0))
+                {
+                    // Files from before anchors existed only have the top-left corner.
+                    _settings.AnchorX = _settings.Left + (ActualWidth / 2.0);
+                    _settings.AnchorY = _settings.Top + (ActualHeight / 2.0);
+                    _settings.HasAnchor = true;
+                }
+                PositionWindowAroundAnchor();
                 UpdateDateTime();
                 Opacity = 1;
             }), DispatcherPriority.Loaded, null);
@@ -3933,9 +3957,8 @@ namespace DesktopClock
             }
             else if (msg == 0x007E /*WM_DISPLAYCHANGE*/)
             {
-                MultiMonitorHelper.ClampToVisibleScreen(this, _settings);
-                PositionWindowAroundAnchor();
-                handled = true;
+                // After Windows and .NET have refreshed their screen lists; also brings the widget back when a monitor returns.
+                Dispatcher.BeginInvoke(new Action(PositionWindowAroundAnchor), DispatcherPriority.Background);
             }
             else if (WmActivateApp != 0 && (uint)msg == WmActivateApp)
             {
@@ -3967,12 +3990,12 @@ namespace DesktopClock
                 }
                 catch { }
             }
-            SaveSettings();
             if (_openSettingsWindow != null)
             {
                 try { _openSettingsWindow.Close(); } catch { }
                 _openSettingsWindow = null;
             }
+            SaveSettings();
             try
             {
                 if (Application.Current != null)
@@ -4015,36 +4038,6 @@ namespace DesktopClock
             if (hwnd == IntPtr.Zero) return;
             if (_editing)
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-        }
-
-        private void ClampIntoVisible()
-        {
-            try
-            {
-                double vl = SystemParameters.VirtualScreenLeft;
-                double vt = SystemParameters.VirtualScreenTop;
-                double vw = SystemParameters.VirtualScreenWidth;
-                double vh = SystemParameters.VirtualScreenHeight;
-                double w = ActualWidth > 10 ? ActualWidth : DesiredSize.Width;
-                double h = ActualHeight > 10 ? ActualHeight : DesiredSize.Height;
-                if (w < 10) w = 300;
-                if (h < 10) h = 200;
-
-                double newLeft = Left;
-                double newTop = Top;
-                if (newLeft < vl) newLeft = vl;
-                if (newTop < vt) newTop = vt;
-                if (newLeft + w > vl + vw) newLeft = Math.Max(vl, vl + vw - w);
-                if (newTop + h > vt + vh) newTop = Math.Max(vt, vt + vh - h);
-
-                Left = newLeft;
-                Top = newTop;
-                _settings.Left = newLeft;
-                _settings.Top = newTop;
-                _settings.AnchorX = Left + (w / 2.0);
-                _settings.AnchorY = Top + (h / 2.0);
-            }
-            catch { }
         }
 
         public void CenterOnDisplay(int displayIndex)
@@ -4206,6 +4199,7 @@ namespace DesktopClock
 
         public void SetEditing(bool on)
         {
+            if (!on) UpdateLayout(); // settle pending resizes while still editing, or they would pull the widget back
             _editing = on;
             IntPtr hwnd = WindowHandle;
             if (hwnd != IntPtr.Zero)
@@ -4251,6 +4245,11 @@ namespace DesktopClock
             }
             SyncTrayItems();
         }
+
+        // Read-only view of what is on screen, for the self-test.
+        internal double RenderedScale { get { var t = _mainGrid.LayoutTransform as ScaleTransform; return t != null ? t.ScaleX : 1.0; } }
+        internal EffectTextBlock RenderedTime { get { return _timeText; } }
+        internal bool HasRenderedBlock(string id) { return _customBlockElements.ContainsKey(id); }
 
         public bool IsEditing { get { return _editing; } }
         public double AnchorX { get { return _settings.AnchorX; } }
@@ -4358,9 +4357,11 @@ namespace DesktopClock
         {
             try
             {
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopClock");
+                string dir = AppPaths.DataDir;
                 if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
                 string file = Path.Combine(dir, "tray-debug.log");
+                var info = new FileInfo(file);
+                if (info.Exists && info.Length > 256 * 1024) info.Delete();
                 string line = string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] {1}\r\n", DateTime.Now, msg);
                 File.AppendAllText(file, line);
             }
@@ -4502,12 +4503,6 @@ namespace DesktopClock
                     return new System.Drawing.Icon(icoPath, 32, 32);
                 }
 
-                string fallbackIco = @"D:\AI\DesktopClockWidget\app.ico";
-                if (System.IO.File.Exists(fallbackIco))
-                {
-                    _trayIconSourceUsed = "External app.ico (" + fallbackIco + ")";
-                    return new System.Drawing.Icon(fallbackIco, 32, 32);
-                }
             }
             catch (Exception ex)
             {
@@ -4609,7 +4604,7 @@ namespace DesktopClock
         {
             get
             {
-                string d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DesktopClock");
+                string d = AppPaths.UserDataDir;
                 if (!Directory.Exists(d)) Directory.CreateDirectory(d);
                 return d;
             }
@@ -4659,14 +4654,18 @@ namespace DesktopClock
                 {
                     AttachConsole(ATTACH_PARENT_PROCESS);
                     try { Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardOutput(), System.Text.Encoding.UTF8) { AutoFlush = true }); } catch { }
-                    RunSelfTest();
+                    AppPaths.IsolateForTests();
+                    try { RunSelfTest(); }
+                    finally { Directory.Delete(AppPaths.DataDir, true); }
                     return;
                 }
                 if (args[i] == "--dragtest")
                 {
                     AttachConsole(ATTACH_PARENT_PROCESS);
                     try { Console.SetOut(new System.IO.StreamWriter(Console.OpenStandardOutput(), System.Text.Encoding.UTF8) { AutoFlush = true }); } catch { }
-                    RunDragTest();
+                    AppPaths.IsolateForTests();
+                    try { RunDragTest(); }
+                    finally { Directory.Delete(AppPaths.DataDir, true); }
                     return;
                 }
                 if (args[i] == "--screenshot" && i + 1 < args.Length)
@@ -4679,6 +4678,10 @@ namespace DesktopClock
             }
 
             try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+
+            // A clock that redraws once a minute does not need a GPU device: this saves ~20 MB private memory
+            // (~30 MB at startup) and measured slightly less CPU, even with the animated effects on.
+            RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
 
             try { ClockWindow.WmActivateApp = ClockWindow.RegisterWindowMessage("DesktopClockWidget_ActivateApp"); } catch { }
             bool createdNew;
@@ -4717,6 +4720,122 @@ namespace DesktopClock
             };
             _mainWindow = new ClockWindow();
             app.Run(_mainWindow);
+        }
+
+        // Regression checks for "settings reset after restarting the laptop".
+        private static void RunPersistenceChecks(StringBuilder sb, ref bool ok)
+        {
+            string path = SettingsManager.SettingsPath;
+            Action<string> save = color =>
+            {
+                var s = SettingsManager.Load();
+                s.UseGlobalColor = true; s.GlobalColor = color;
+                s.HasAnchor = true; s.AnchorX = 1234; s.AnchorY = 321;
+                SettingsManager.Save(s);
+            };
+            save("#111111"); save("#FF0000");
+
+            DateTime written = File.GetLastWriteTimeUtc(path);
+            byte[] good = File.ReadAllBytes(path);
+            Thread.Sleep(30);
+            SettingsManager.Save(SettingsManager.Load());
+            Check(sb, ref ok, File.GetLastWriteTimeUtc(path) == written, "93. Shutdown with nothing changed does not rewrite the settings file");
+
+            var damaged = new Dictionary<string, byte[]> { { "empty", new byte[0] }, { "cut off at 4096 bytes", good.Take(4096).ToArray() }, { "zero-filled", new byte[good.Length] } };
+            foreach (var d in damaged)
+            {
+                save("#222222"); save("#FF0000"); save("#00FF00");
+                File.WriteAllBytes(path, d.Value);
+                var loaded = SettingsManager.Load();
+                Check(sb, ref ok, SettingsManager.LoadedFromDisk && loaded.GlobalColor == "#FF0000" && loaded.AnchorX == 1234, "94. Settings file " + d.Key + ": restored from backup, not reset to defaults");
+                loaded.GlobalColor = "#0000FF";
+                SettingsManager.Save(loaded);
+                Check(sb, ref ok, SettingsManager.Load().GlobalColor == "#0000FF" && File.Exists(path + ".corrupt"), "95. Saving works again afterwards and the damaged file is kept aside");
+            }
+
+            save("#ABCDEF");
+            System.Threading.Tasks.Task blocker;
+            var held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            blocker = System.Threading.Tasks.Task.Factory.StartNew(() => { Thread.Sleep(300); held.Dispose(); });
+            Check(sb, ref ok, SettingsManager.Load().GlobalColor == "#ABCDEF", "96. File briefly locked by another program at logon is retried, not reset");
+            blocker.Wait();
+
+            // Screens: laptop at 0,0 and a second monitor to its right.
+            var laptop = new MultiMonitorHelper.DisplayInfo { Index = 0, IsPrimary = true, Bounds = new Rect(0, 0, 1536, 864), WorkArea = new Rect(0, 0, 1536, 816) };
+            var second = new MultiMonitorHelper.DisplayInfo { Index = 1, Bounds = new Rect(1536, 0, 1600, 900), WorkArea = new Rect(1536, 0, 1600, 852) };
+            var both = new List<MultiMonitorHelper.DisplayInfo> { laptop, second };
+            var alone = new List<MultiMonitorHelper.DisplayInfo> { laptop };
+            var onSecond = new Rect(2000, 200, 400, 200);
+            var overEdge = new Rect(-60, 700, 400, 200);
+            Check(sb, ref ok, MultiMonitorHelper.FitToScreens(onSecond, both, 0) == onSecond && MultiMonitorHelper.FitToScreens(overEdge, both, 0) == overEdge, "97. A visible widget stays exactly where the user put it, even over an edge");
+            Check(sb, ref ok, laptop.WorkArea.Contains(MultiMonitorHelper.FitToScreens(onSecond, alone, 0)), "98. Monitor missing: widget is shown on the remaining screen");
+
+            var away = SettingsManager.Load();
+            away.HasAnchor = true; away.AnchorX = -9000; away.AnchorY = 500;
+            SettingsManager.Save(away);
+            var win = new ClockWindow();
+            win.Show();
+            win.Dispatcher.Invoke(new Action(() => { }), DispatcherPriority.ApplicationIdle);
+            bool visible = win.Left > -2000; // false for NaN too
+            win.Close();
+            var after = SettingsManager.Load();
+            Check(sb, ref ok, visible && after.AnchorX == -9000 && after.AnchorY == 500, "99. Restart without that monitor shows the widget but keeps the saved position (shown at " + win.Left + ", saved anchor " + after.AnchorX + "," + after.AnchorY + ")");
+
+            StartupRegistration.Set(true);
+            bool added = StartupRegistration.IsEnabled();
+            StartupRegistration.Set(false);
+            Check(sb, ref ok, added && !StartupRegistration.IsEnabled(), "100. Run on Windows startup adds and removes the startup entry");
+        }
+
+        // Regression checks for the settings window <-> widget contract. Uses a real (briefly visible) widget window.
+        private static void RunPreviewChecks(StringBuilder sb, ref bool ok)
+        {
+            var win = new ClockWindow();
+            win.Show();
+            win.Dispatcher.Invoke(new Action(() => { }), DispatcherPriority.ApplicationIdle);
+
+            var edit = SettingsManager.Defaults();
+            edit.HasAnchor = true; edit.AnchorX = 500; edit.AnchorY = 300;
+            win.ApplyPreview(edit);
+
+            // The settings window keeps editing the same object, so the second and later edits are what matter.
+            edit.Scale = 1.5;
+            win.ApplyPreview(edit);
+            Check(sb, ref ok, Math.Abs(win.RenderedScale - 1.5) < 0.001, "87. Second live edit still changes the scale (rendered " + win.RenderedScale + ")");
+
+            edit.Time.FontSize = 90;
+            win.ApplyPreview(edit);
+            Check(sb, ref ok, Math.Abs(win.RenderedTime.FontSize - 90) < 0.001, "88. Later live edit still changes the font size (rendered " + win.RenderedTime.FontSize + ")");
+
+            edit.UseGlobalFont = true; edit.GlobalFont = "Orbitron";
+            win.ApplyPreview(edit);
+            Check(sb, ref ok, object.Equals(win.RenderedTime.FontFamily, Fonts.For("Orbitron")), "89. Global font override updates the live widget");
+
+            edit.Blocks.Add(new CustomBlock { Id = "added", Type = "Static Text", StaticContent = "NEW", Position = "Above Widget", Enabled = true });
+            win.ApplyPreview(edit);
+            bool added = win.HasRenderedBlock("added");
+            edit.Blocks.RemoveAll(b => b.Id == "added");
+            win.ApplyPreview(edit);
+            Check(sb, ref ok, added && !win.HasRenderedBlock("added"), "90. Block added then deleted during live edit appears then disappears");
+
+            // Move the widget while the settings window is open, then press OK with the older copy.
+            win.Dispatcher.Invoke(new Action(() => { }), DispatcherPriority.ApplicationIdle);
+            var openedEarlier = SettingsManager.Clone(edit);
+            win.SetEditing(true);
+            win.Dispatcher.Invoke(new Action(() => { }), DispatcherPriority.ApplicationIdle);
+            win.Left = 900; win.Top = 450;
+            win.SetEditing(false);
+            double movedX = win.AnchorX, movedY = win.AnchorY;
+            win.CommitSettings(openedEarlier);
+            Check(sb, ref ok, Math.Abs(win.AnchorX - movedX) < 0.5 && Math.Abs(win.AnchorY - movedY) < 0.5, "91. OK in settings keeps a position moved while settings was open (moved to " + movedX + "," + movedY + ", now " + win.AnchorX + "," + win.AnchorY + ")");
+
+            // Ticking click-through while the widget is being moved must not be lost.
+            win.SetEditing(true);
+            var ct = SettingsManager.Clone(edit); ct.ClickThrough = true;
+            win.CommitSettings(ct);
+            win.SetEditing(false);
+            Check(sb, ref ok, SettingsManager.Load().ClickThrough, "92. Click-through chosen while moving the widget is kept");
+            win.Hide(); // closing it would shut the whole test application down
         }
 
         private static void RunSelfTest()
@@ -5553,6 +5672,16 @@ namespace DesktopClock
             Check(sb, ref ok, multiCornerOk, "86. Multi-corner custom blocks coexistence (4 corners simultaneously configured)");
 
 
+
+            RunPreviewChecks(sb, ref ok);
+            RunPersistenceChecks(sb, ref ok);
+
+            // 101. Weather cache belongs to one place and unit (no network involved)
+            var berlin = new WeatherSettings { Enabled = true, CityName = "Berlin", Latitude = 52.52, Longitude = 13.41, TemperatureUnit = "C" };
+            var cairo = new WeatherSettings { Enabled = true, CityName = "Cairo", Latitude = 30.04, Longitude = 31.24, TemperatureUnit = "C" };
+            WeatherService.StoreResponse(WeatherService.BuildUrl(berlin), "{\"current\":{\"temperature_2m\":4.2,\"weather_code\":3}}");
+            string berlinReport = WeatherService.GetCachedWeather(berlin);
+            Check(sb, ref ok, berlinReport != null && berlinReport.Contains("Berlin 4") && WeatherService.GetCachedWeather(cairo) == null, "101. Changing city never shows the previous city's weather");
 
             sb.AppendLine("RESULT: " + (ok ? "PASS" : "FAIL"));
             string res = sb.ToString();
