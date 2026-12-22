@@ -2,6 +2,21 @@
 
 All notable changes to DesktopClock Widget are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Settings reset after restarting Windows**: saving emptied the settings file before writing it, so a shutdown in that moment left it damaged, and the next start silently replaced it with defaults. Saves are now atomic with a `.bak` copy, unchanged settings are not rewritten at shutdown, and a damaged file is restored from the backup.
+- Saved position is no longer overwritten when a monitor is missing at logon; the widget returns when the monitor does.
+- Pressing OK in Settings no longer moves the widget back to where it was when Settings was opened.
+- Live preview applied only the first change to scale, size, font, removed blocks, and modules.
+- "Run on Windows Startup" did nothing; it now adds or removes the startup entry.
+- Click-through chosen while moving the widget was lost.
+- Weather kept showing the previous city or unit after a change, and "Refresh Now" did nothing.
+- `--selftest` and `--dragtest` no longer overwrite the user's own settings.
+
+### Performance
+- Software rendering: about 20 MB less private memory and 30 MB lower peak, with no measurable CPU cost.
+
 ## [1.1.0] - 2026-08-30
 
 ### Added & Enhanced
